@@ -18,11 +18,11 @@ const ADMIN_CHAT_ID = process.env.TELEGRAM_ADMIN_CHAT_ID || '6938216386';
 const TARGET_RISK_USD = 50; // Micro-risk ($50 risk per trade to protect $311 drawdown buffer)
 
 const SYMBOLS = [
-  { id: 'GOLD', name: 'Gold (Spot)', tvTicker: 'OANDA:XAUUSD', ticker: 'GC=F', fallbackPair: 'PAXG-USD', source: 'yahoo', unit: 'XAU', decimals: 2, icon: '🪙' },
-  { id: 'BTC', name: 'Bitcoin', tvTicker: 'BINANCE:BTCUSDT', pair: 'BTC-USD', source: 'coinbase', unit: 'BTC', decimals: 2, icon: '₿' },
-  { id: 'ETH', name: 'Ethereum', tvTicker: 'BINANCE:ETHUSDT', pair: 'ETH-USD', source: 'coinbase', unit: 'ETH', decimals: 2, icon: 'Ξ' },
-  { id: 'SOL', name: 'Solana', tvTicker: 'BINANCE:SOLUSDT', pair: 'SOL-USD', source: 'coinbase', unit: 'SOL', decimals: 2, icon: '◎' },
-  { id: 'NQ', name: 'Nasdaq 100 ETF', tvTicker: 'NASDAQ:QQQ', ticker: 'NQ=F', fallbackTicker: 'QQQ', source: 'yahoo', unit: 'QQQ', decimals: 2, icon: '📊' },
+  { id: 'GOLD', name: 'Gold (Spot)', tvTicker: 'OANDA:XAUUSD', ticker: 'GC=F', fallbackPair: 'PAXG-USD', source: 'tv', is24x7: false, unit: 'XAU', decimals: 2, icon: '🪙' },
+  { id: 'BTC', name: 'Bitcoin', tvTicker: 'BINANCE:BTCUSDT', pair: 'BTC-USD', source: 'tv', is24x7: true, unit: 'BTC', decimals: 2, icon: '₿' },
+  { id: 'ETH', name: 'Ethereum', tvTicker: 'BINANCE:ETHUSDT', pair: 'ETH-USD', source: 'tv', is24x7: true, unit: 'ETH', decimals: 2, icon: 'Ξ' },
+  { id: 'SOL', name: 'Solana', tvTicker: 'BINANCE:SOLUSDT', pair: 'SOL-USD', source: 'tv', is24x7: true, unit: 'SOL', decimals: 2, icon: '◎' },
+  { id: 'NQ', name: 'Nasdaq 100 ETF', tvTicker: 'NASDAQ:QQQ', ticker: 'QQQ', fallbackTicker: 'QQQ', source: 'tv', is24x7: false, unit: 'QQQ', decimals: 2, icon: '📊' },
 ];
 
 const lastAlerted = {};
@@ -264,29 +264,51 @@ async function fetchTradingViewScanner(endpoint, tickers) {
       },
       body: JSON.stringify({
         symbols: { tickers },
-        columns: ['close', 'open', 'high', 'low', 'change', 'EMA50', 'EMA200', 'ATR', 'RSI', 'VWAP']
+        columns: [
+          'close', 'open', 'high', 'low', 'change',
+          'close|60', 'open|60', 'high|60', 'low|60', 'close[1]|60',
+          'EMA50|60', 'EMA200|60', 'ATR|60',
+          'DonchCh20.Upper|60', 'DonchCh20.Lower|60',
+          'DonchCh20.Upper[1]|60', 'DonchCh20.Lower[1]|60',
+          'RSI|60', 'VWAP'
+        ]
       })
     });
     if (!res.ok) return {};
     const data = await res.json();
     const map = {};
     (data?.data || []).forEach(item => {
-      const [close, open, high, low, change, ema50, ema200, atr, rsi, vwap] = item.d || [];
+      const [
+        close, open, high, low, change,
+        close60, open60, high60, low60, prevClose60,
+        ema50_60, ema200_60, atr60,
+        donchHigh60, donchLow60,
+        prevDonchHigh60, prevDonchLow60,
+        rsi60, vwap
+      ] = item.d || [];
       map[item.s] = {
-        close,
-        open,
-        high,
-        low,
+        close: close60 ?? close,
+        open: open60 ?? open,
+        high: high ?? high60,
+        low: low ?? low60,
+        barHigh60: high60,
+        barLow60: low60,
+        prevClose60,
         change: Number(change?.toFixed(2)) || 0,
-        ema50,
-        ema200,
-        atr,
-        rsi,
+        ema50: ema50_60,
+        ema200: ema200_60,
+        atr: atr60,
+        donchHigh: donchHigh60,
+        donchLow: donchLow60,
+        prevDonchHigh: prevDonchHigh60,
+        prevDonchLow: prevDonchLow60,
+        rsi: rsi60,
         vwap
       };
     });
     return map;
   } catch (e) {
+    console.error(`[TV SCAN ERR] ${endpoint}: ${e.message}`);
     return {};
   }
 }
@@ -302,139 +324,118 @@ async function fetchAllTradingViewData() {
 
 async function scanMarket(target, tvQuote) {
   try {
-    let candles = [];
-    let feedLabel = target.tvTicker || target.ticker || target.pair;
+    const feedLabel = target.tvTicker || target.ticker || target.pair;
 
-    if (target.source === 'yahoo') {
-      candles = await fetchYahooCandles(target.ticker);
-      if (candles.length < 55 && target.fallbackTicker) {
-        candles = await fetchYahooCandles(target.fallbackTicker);
-      }
-      if (candles.length < 55 && target.fallbackPair) {
-        candles = await fetchCoinbaseCandles(target.fallbackPair);
-      }
-    } else {
-      candles = await fetchCoinbaseCandles(target.pair);
+    // 100% Pure TradingView 1-Hour (|60) Institutional Trend-Rider Pro Engine
+    // Eliminates all ticker/scale mismatches (e.g. NQ=F vs QQQ, GC=F vs OANDA:XAUUSD)
+    if (
+      !tvQuote ||
+      typeof tvQuote.close !== 'number' ||
+      typeof tvQuote.prevClose60 !== 'number' ||
+      typeof tvQuote.ema200 !== 'number' ||
+      typeof tvQuote.prevDonchHigh !== 'number' ||
+      typeof tvQuote.prevDonchLow !== 'number'
+    ) {
+      console.warn(`[SCAN SKIP] Missing complete TradingView 1H data for ${target.name} (${feedLabel})`);
+      return null;
     }
 
-    if (candles.length < 25) return null;
+    const curClose = tvQuote.close;
+    const prevClose = tvQuote.prevClose60;
+    const ema50 = tvQuote.ema50 ?? curClose;
+    const ema200 = tvQuote.ema200;
+    const curAtr = (typeof tvQuote.atr === 'number' && tvQuote.atr > 0) ? tvQuote.atr : curClose * 0.005;
+    const highest20H = tvQuote.prevDonchHigh;
+    const lowest20H = tvQuote.prevDonchLow;
 
-    // Direct override with TradingView real-time spot quote
-    if (tvQuote && typeof tvQuote.close === 'number') {
-      const last = candles[candles.length - 1];
-      last.close = tvQuote.close;
-      if (typeof tvQuote.high === 'number') last.high = Math.max(last.high, tvQuote.high);
-      if (typeof tvQuote.low === 'number') last.low = Math.min(last.low, tvQuote.low);
+    // Exact 1:1 Pine Script v6 Entry Rules on TradingView 1H Chart:
+    // bullTrend  = close > ema200
+    // longBreak  = ta.crossover(close, ta.highest(high, 20)[1]) and bullTrend
+    // bearTrend  = close < ema200
+    // shortBreak = ta.crossunder(close, ta.lowest(low, 20)[1]) and bearTrend
+    const bullTrend = curClose > ema200;
+    const bearTrend = curClose < ema200;
+
+    const longBreak = curClose > highest20H && prevClose <= highest20H && bullTrend;
+    const shortBreak = curClose < lowest20H && prevClose >= lowest20H && bearTrend;
+
+    const hourBucket = Math.floor(Date.now() / 3600000);
+    let firedOnLastBar = null;
+    let lastSignal = marketRegistry[target.id]?.lastSignal || null;
+
+    if (longBreak) {
+      const risk = curAtr * 2.0;
+      firedOnLastBar = {
+        type: 'BUY',
+        time: hourBucket,
+        entry: curClose,
+        sl: curClose - risk,
+        trailStop: curClose - curAtr * 3.0,
+        risk,
+        tp1: curClose + risk * 1.5,
+        tp2: curClose + risk * 3.0,
+        triggerLevel: highest20H,
+      };
+      lastSignal = firedOnLastBar;
+    } else if (shortBreak) {
+      const risk = curAtr * 2.0;
+      firedOnLastBar = {
+        type: 'SHORT',
+        time: hourBucket,
+        entry: curClose,
+        sl: curClose + risk,
+        trailStop: curClose + curAtr * 3.0,
+        risk,
+        tp1: curClose - risk * 1.5,
+        tp2: curClose - risk * 3.0,
+        triggerLevel: lowest20H,
+      };
+      lastSignal = firedOnLastBar;
     }
-
-    const closes = candles.map((c) => c.close);
-    const highs = candles.map((c) => c.high);
-    const lows = candles.map((c) => c.low);
-
-    // 1-Hour Institutional Trend-Rider Pro Engine
-    const emaPeriod = Math.min(closes.length > 100 ? 50 : 20, Math.floor(closes.length / 2));
-    const emaBaseline = calculateEMA(closes, emaPeriod);
-    const atr = calculateATRSeries(highs, lows, closes, 14);
 
     let marketState = 0;
-    let lastSignal = null;
-    let firedOnLastBar = null;
-    let dynamicTrailStop = null;
-
-    // Scan through confirmed 1-Hour closes
-    const lookback = Math.min(20, Math.floor(candles.length / 2));
-    for (let i = lookback; i < candles.length; i++) {
-      const curClose = closes[i];
-      const curHigh = highs[i];
-      const curLow = lows[i];
-      const curAtr = atr[i] || 1;
-      const curEma = emaBaseline[i] || curClose;
-
-      // Highest high and lowest low of previous 20 hours
-      const highest20H = Math.max(...highs.slice(i - lookback, i));
-      const lowest20H = Math.min(...lows.slice(i - lookback, i));
-
-      const bullTrend = curClose > curEma;
-      const bearTrend = curClose < curEma;
-
-      const longBreak = curClose > highest20H && closes[i - 1] <= highest20H && bullTrend;
-      const shortBreak = curClose < lowest20H && closes[i - 1] >= lowest20H && bearTrend;
-
-      // Dynamic ATR Trailing Stop ratchet
-      if (marketState === 1 && dynamicTrailStop) {
-        dynamicTrailStop = Math.max(dynamicTrailStop, curHigh - curAtr * 3.0);
-        if (curClose < dynamicTrailStop) {
-          marketState = 0; // Exited long on trailing stop
-        }
-      } else if (marketState === -1 && dynamicTrailStop) {
-        dynamicTrailStop = Math.min(dynamicTrailStop, curLow + curAtr * 3.0);
-        if (curClose > dynamicTrailStop) {
-          marketState = 0; // Exited short on trailing stop
-        }
-      }
-
-      if (longBreak && marketState <= 0) {
-        marketState = 1;
-        dynamicTrailStop = curClose - curAtr * 2.0;
-        const risk = curAtr * 2.0;
-        lastSignal = {
-          type: 'BUY',
-          time: candles[i].time,
-          entry: curClose,
-          sl: dynamicTrailStop,
-          trailStop: dynamicTrailStop,
-          risk,
-          tp1: curClose + risk * 1.5,
-          tp2: curClose + risk * 3.0,
-          triggerLevel: highest20H,
-        };
-        if (i === candles.length - 1) firedOnLastBar = lastSignal;
-      } else if (shortBreak && marketState >= 0) {
-        marketState = -1;
-        dynamicTrailStop = curClose + curAtr * 2.0;
-        const risk = curAtr * 2.0;
-        lastSignal = {
-          type: 'SHORT',
-          time: candles[i].time,
-          entry: curClose,
-          sl: dynamicTrailStop,
-          trailStop: dynamicTrailStop,
-          risk,
-          tp1: curClose - risk * 1.5,
-          tp2: curClose - risk * 3.0,
-          triggerLevel: lowest20H,
-        };
-        if (i === candles.length - 1) firedOnLastBar = lastSignal;
-      }
+    let bias = '⚪️ 1H CONSOLIDATING';
+    if (longBreak) {
+      marketState = 1;
+      bias = '🟢 1H LONG BREAKOUT';
+    } else if (shortBreak) {
+      marketState = -1;
+      bias = '🔴 1H SHORT BREAKDOWN';
+    } else if (curClose > ema200 && curClose > ema50) {
+      marketState = 1;
+      bias = '🟢 1H BULLISH';
+    } else if (curClose < ema200 && curClose < ema50) {
+      marketState = -1;
+      bias = '🔴 1H BEARISH';
     }
 
-    const curClose = (tvQuote && typeof tvQuote.close === 'number') ? tvQuote.close : closes[closes.length - 1];
-    const bias = marketState === 1 ? '🟢 1H LONG' : marketState === -1 ? '🔴 1H SHORT' : '⚪️ NEUTRAL';
-
     // Store state in global registry for Telegram bot queries
-    const lastBar = candles[candles.length - 1];
     marketRegistry[target.id] = {
       id: target.id,
       name: target.name,
       tvTicker: target.tvTicker,
+      is24x7: target.is24x7,
       price: curClose,
-      open: tvQuote?.open ?? lastBar.open,
-      high: tvQuote?.high ?? Math.max(...highs.slice(-20)),
-      low: tvQuote?.low ?? Math.min(...lows.slice(-20)),
-      change: tvQuote?.change ?? 0,
+      open: tvQuote.open ?? curClose,
+      high: highest20H,
+      low: lowest20H,
+      dayHigh: tvQuote.high ?? highest20H,
+      dayLow: tvQuote.low ?? lowest20H,
+      change: tvQuote.change ?? 0,
       bias,
       marketState,
-      emaBaseline: tvQuote?.ema50 ?? emaBaseline[emaBaseline.length - 1],
-      ema200: tvQuote?.ema200 ?? (curClose * 1.05),
-      atr: tvQuote?.atr ?? atr[atr.length - 1],
+      emaBaseline: ema50,
+      ema200,
+      atr: curAtr,
       lastSignal,
       freshSignalOnLastBar: !!firedOnLastBar,
-      isGreen: tvQuote ? tvQuote.close >= tvQuote.open : curClose >= lastBar.open,
-      isRed: tvQuote ? tvQuote.close < tvQuote.open : curClose < lastBar.open,
-      source: target.tvTicker ? `TradingView (${target.tvTicker})` : feedLabel
+      isGreen: curClose >= (tvQuote.open ?? curClose),
+      isRed: curClose < (tvQuote.open ?? curClose),
+      source: `TradingView (${target.tvTicker})`
     };
 
-    if (firedOnLastBar) {
+    const skipClosedMarket = !target.is24x7 && isWeekendShieldActive();
+    if (firedOnLastBar && !skipClosedMarket) {
       const alertKey = `${target.id}_${firedOnLastBar.type}_${firedOnLastBar.time}`;
       if (lastAlerted[target.id] !== alertKey) {
         lastAlerted[target.id] = alertKey;
@@ -448,7 +449,7 @@ async function scanMarket(target, tvQuote) {
         const msg =
           `🚀 <b>CANDLESIGHT 1H INSTITUTIONAL ALERT</b>\n\n` +
           `${target.icon} <b>${target.name} — ${badge}</b>\n` +
-          `📍 <b>Entry:</b> ${formatPrice(firedOnLastBar.entry)}\n` +
+          `📍 <b>Entry:</b> ${formatPrice(firedOnLastBar.entry)} (20H Trigger: ${formatPrice(firedOnLastBar.triggerLevel)})\n` +
           `🛡 <b>Dynamic ATR Trail Stop:</b> ${formatPrice(firedOnLastBar.sl)}\n` +
           `🎯 <b>Target 1 (+1.5R):</b> ${formatPrice(firedOnLastBar.tp1)}\n` +
           `🎯 <b>Target 2 (+3.0R Runner):</b> ${formatPrice(firedOnLastBar.tp2)}\n\n` +
@@ -459,9 +460,9 @@ async function scanMarket(target, tvQuote) {
           `🛡 <b>PROP EVAL SIZING (Vest / Apex):</b>\n` +
           `• Size: ${sugSize} (~$50 max risk)\n` +
           `• Leaves >90% of your evaluation buffer completely safe!\n\n` +
-          `<i>TradingView Feed: ${target.tvTicker}. Free script: candlesightai.com/script</i>`;
+          `<i>Verified 1H TradingView Feed: ${target.tvTicker} | 200 EMA: ${formatPrice(ema200)}</i>`;
 
-        console.log(`[ALERT] Fired 1H ${badge} on ${target.name} (${feedLabel}) @ ${curClose}`);
+        console.log(`[ALERT] Fired 1H ${badge} on ${target.name} (${feedLabel}) @ ${curClose} (20H Trigger: ${firedOnLastBar.triggerLevel}, EMA200: ${ema200.toFixed(2)})`);
         await sendTelegramMessage(msg);
       }
     }
@@ -552,14 +553,14 @@ async function pollTelegramUpdates() {
       else if (lower.includes('btc') || lower.includes('bitcoin')) matchedTarget = 'BTC';
       else if (lower.includes('eth') || lower.includes('ethereum')) matchedTarget = 'ETH';
       else if (lower.includes('sol') || lower.includes('solana')) matchedTarget = 'SOL';
-      else if (lower.includes('nq') || lower.includes('nasdaq')) matchedTarget = 'NQ';
+      else if (lower.includes('nq') || lower.includes('nasdaq') || lower.includes('qqq')) matchedTarget = 'NQ';
 
       if (matchedTarget && marketRegistry[matchedTarget]) {
         const info = marketRegistry[matchedTarget];
         const curAtr = info.atr || 1;
         const distFromEma = Math.abs(info.price - (info.emaBaseline || info.price));
         const isOverextended = distFromEma > curAtr * 1.5;
-        const inDeadZone = isOutsideTradingHours();
+        const inDeadZone = !info.is24x7 && isOutsideTradingHours();
 
         let verdict = '';
         let advice = '';
@@ -569,25 +570,25 @@ async function pollTelegramUpdates() {
           advice = `Off-hours / low liquidity window. Volume is compressed. Preserve capital.`;
         } else if (isOverextended) {
           verdict = `❌ <b>NO: DO NOT CHASE ${info.name || matchedTarget}</b>`;
-          advice = `Price is overextended (${distFromEma.toFixed(1)} from 1H EMA baseline vs ATR ${curAtr.toFixed(1)}). Wait for a healthy retest.`;
-        } else if (info.bias.includes('SHORT') && info.isGreen) {
+          advice = `Price is overextended (${distFromEma.toFixed(1)} from 1H EMA50 vs ATR ${curAtr.toFixed(1)}). Wait for a healthy retest.`;
+        } else if (info.marketState === -1 && info.isGreen) {
           verdict = `❌ <b>NO: DO NOT SHORT ${info.name || matchedTarget}</b>`;
           advice = `Price is actively bouncing up (green 1H bar). Never short into upward momentum! Wait for a rejection at resistance.`;
-        } else if (info.bias.includes('LONG') && info.isRed) {
+        } else if (info.marketState === 1 && info.isRed) {
           verdict = `❌ <b>NO: DO NOT BUY ${info.name || matchedTarget}</b>`;
-          advice = `Price is actively pulling back (red 1H bar). Never buy into falling knife! Wait for confirmation at support.`;
+          advice = `Price is actively pulling back (red 1H bar). Never buy into a falling knife! Wait for confirmation at support.`;
         } else if (!info.freshSignalOnLastBar) {
           verdict = `⏸ <b>NO FRESH BREAKOUT ON ${info.name || matchedTarget}</b>`;
-          advice = `Current trend state is ${info.bias}. Range: ${formatPrice(info.low)} – ${formatPrice(info.high)}. Coiling within channel; wait for clean 1H breakout.`;
-        } else if (info.bias.includes('LONG')) {
+          advice = `Current trend state is ${info.bias}. 20H Channel: ${formatPrice(info.low)} – ${formatPrice(info.high)}. Wait for a clean 1H close outside the channel.`;
+        } else if (info.marketState === 1) {
           verdict = `✅ <b>YES: TAKE ${info.name || matchedTarget} LONG</b>`;
-          advice = `Confirmed fresh 1H breakout above 20H channel high. Sizing: Micro-lot (~$50 max risk).`;
-        } else if (info.bias.includes('SHORT')) {
+          advice = `Confirmed fresh 1H breakout above 20H channel high (${formatPrice(info.high)}). Sizing: Micro-lot (~$50 max risk).`;
+        } else if (info.marketState === -1) {
           verdict = `✅ <b>YES: TAKE ${info.name || matchedTarget} SHORT</b>`;
-          advice = `Confirmed fresh 1H breakdown below 20H channel low. Sizing: Micro-lot (~$50 max risk).`;
+          advice = `Confirmed fresh 1H breakdown below 20H channel low (${formatPrice(info.low)}). Sizing: Micro-lot (~$50 max risk).`;
         } else {
           verdict = `❌ <b>NO: STAY FLAT ON ${info.name || matchedTarget}</b>`;
-          advice = `Consolidating inside 1H range (${formatPrice(info.low)} – ${formatPrice(info.high)}). Awaiting breakout.`;
+          advice = `Consolidating inside 1H 20H channel (${formatPrice(info.low)} – ${formatPrice(info.high)}). Awaiting breakout.`;
         }
 
         let levelsStr = '';
@@ -599,7 +600,8 @@ async function pollTelegramUpdates() {
           `${verdict}\n\n` +
           `• <b>Price:</b> ${formatPrice(info.price)} (${info.change >= 0 ? '+' : ''}${info.change}%)\n` +
           `• <b>Feed:</b> ${info.source || 'TradingView'}\n` +
-          `• <b>Session Range:</b> ${formatPrice(info.low)} – ${formatPrice(info.high)}\n` +
+          `• <b>20H Channel:</b> ${formatPrice(info.low)} – ${formatPrice(info.high)}\n` +
+          `• <b>1H 200 EMA:</b> ${formatPrice(info.ema200)}\n` +
           `• <b>Status:</b> ${info.bias}` +
           levelsStr +
           `\n\n💡 <i>${advice}</i>`;
@@ -609,7 +611,7 @@ async function pollTelegramUpdates() {
 
       // Direct TP / SL question handler
       if (lower.includes('tp') || lower.includes('sl') || lower.includes('target') || lower.includes('stop')) {
-        const active = Object.values(marketRegistry).find(s => (s.bias === '🟢 LONG' || s.bias === '🔴 SHORT') && s.lastSignal);
+        const active = Object.values(marketRegistry).find(s => s.marketState !== 0 && s.lastSignal);
         if (active) {
           const sig = active.lastSignal;
           const reply = 
