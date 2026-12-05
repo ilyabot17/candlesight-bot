@@ -1,0 +1,38 @@
+name: CandleSight 24/7 Cloud 1H Scanner
+
+on:
+  schedule:
+    - cron: '2,17,32,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: candlesight-cloud-scanner
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run 1H Cloud Market Scan
+        run: node cloud-scan.js
+
+      - name: Save alert deduplication state if changed
+        run: |
+          if [ -n "$(git status --porcelain cloud-state.json)" ]; then
+            git config user.name "CandleSight Cloud Bot"
+            git config user.email "bot@candlesightai.com"
+            git add cloud-state.json
+            git commit -m "chore(cloud): record sent 1H alert state [skip ci]"
+            git push
+          fi
