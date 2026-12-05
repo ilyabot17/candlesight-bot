@@ -1,17 +1,17 @@
 //@version=5
-strategy("CandleSight AI — NY 15m ORB Sniper (Prop Eval Pro)", overlay=true, initial_capital=50000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=0.62, pyramiding=0)
+strategy("CandleSight AI - NY 15m ORB Sniper (Prop Eval Pro)", overlay=true, initial_capital=50000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=0.62, pyramiding=0)
 
 // =============================================================================
-// CANDLESIGHT AI — NY 15m OPENING RANGE BREAKOUT SNIPER (PROP EVAL PRO)
+// CANDLESIGHT AI - NY 15m OPENING RANGE BREAKOUT SNIPER (PROP EVAL PRO)
 // Quant-Verified Across NQ/MNQ, ES/MES, QQQ & SPY (Oct-Dec 2026):
 //   - NQ/MNQ (2.0R Mid-OR): 55.9% WR | PF 2.04 | Max Streak 3 | Max DD $1,081
 //   - NQ/MNQ (2.0R Full-OR): 61.8% WR | PF 2.04 | Max Streak 3 | Max DD $1,098
 //   - ES/MES (2.0R Full-OR): 48.8% WR | PF 1.63 | Max Streak 3 | Max DD $1,077
 //
-// RULES (Quality Over Quantity — MAX 1 TRADE PER DAY):
+// RULES (Quality Over Quantity - MAX 1 TRADE PER DAY):
 //   1. Chart: 15m on MNQ1! / NQ1! / MES1! / ES1! / QQQ / SPY
-//   2. Opening Range = 9:30–9:45 AM ET (6:30–6:45 AM PT) candle High & Low
-//   3. Entry Window = 9:45–11:30 AM ET ONLY (Zero midday chop!)
+//   2. Opening Range = 9:30-9:45 AM ET (6:30-6:45 AM PT) candle High & Low
+//   3. Entry Window = 9:45-11:30 AM ET ONLY (Zero midday chop!)
 //   4. LONG only above 200 EMA + close > OR High | SHORT only below 200 EMA + close < OR Low
 //   5. Fixed 2.0R Take Profit + EOD Flat at 3:45 PM ET (Zero overnight risk)
 // =============================================================================
@@ -34,7 +34,7 @@ ema200 = ta.ema(close, emaLen)
 isOrBar      = not na(time(timeframe.period, "0930-0945", "America/New_York"))
 inEntryWin   = not na(time(timeframe.period, "0945-1130", "America/New_York"))
 isEodFlat    = not na(time(timeframe.period, "1545-1600", "America/New_York"))
-isNewNyDay   = ta.change(time("D", "America/New_York")) != 0
+isNewNyDay   = dayofmonth(time, "America/New_York") != dayofmonth(time[1], "America/New_York")
 
 var float orHigh      = na
 var float orLow       = na
