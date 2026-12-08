@@ -3,7 +3,8 @@
     "GOLD": "GOLD_BUY_499055",
     "QQQ": "QQQ_SHORT_499070",
     "SOL": "SOL_SHORT_1796670000000",
-    "ETH": "ETH_SHORT_1796738400000"
+    "ETH": "ETH_SHORT_1796742000000",
+    "BTC": "BTC_SHORT_1796742000000"
   },
   "lastHeartbeatDate": null
 }
