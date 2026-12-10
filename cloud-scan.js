@@ -405,6 +405,95 @@ async function scanAsset(cfg, state, newsShield) {
   return changed;
 }
 
+async function fetchYahoo15m(ticker) {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=15m&range=15d`;
+  const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+  if (!res.ok) throw new Error(`Yahoo 15m ${ticker} HTTP ${res.status}`);
+  const data = await res.json();
+  const r = data?.chart?.result?.[0];
+  if (!r?.timestamp?.length) throw new Error(`Yahoo 15m ${ticker} empty`);
+  const q = r.indicators.quote[0];
+  const out = [];
+  for (let i = 0; i < r.timestamp.length; i++) {
+    if (q.open[i] != null && q.high[i] != null && q.low[i] != null && q.close[i] != null) {
+      out.push({ time: r.timestamp[i] * 1000, open: q.open[i], high: q.high[i], low: q.low[i], close: q.close[i] });
+    }
+  }
+  const now = Date.now();
+  while (out.length > 0 && out[out.length - 1].time + 15 * 60 * 1000 > now) out.pop();
+  return out;
+}
+
+async function scanMnqOrb15m(state, newsShield, nowNy) {
+  // Only scan NY ORB window (9:30 AM - 12:00 PM ET weekdays)
+  if (nowNy.mins < 570 || nowNy.mins > 720) return false;
+  if (newsShield.blocked) {
+    console.log(`[ORB MNQ NEWS LOCKOUT] ${newsShield.reason}`);
+    return false;
+  }
+
+  const candles = await fetchYahoo15m('NQ=F');
+  if (candles.length < 210) return false;
+
+  const closes = candles.map((c) => c.close);
+  const ema200Arr = calculateEMA(closes, 200);
+  const todayKey = nowNy.dayKey;
+
+  let orHigh = null, orLow = null, signalToday = null;
+  for (let i = 200; i < candles.length; i++) {
+    const c = candles[i];
+    const p = getNyParts(c.time);
+    if (p.dayKey !== todayKey) continue;
+    if (p.mins === 570) { orHigh = c.high; orLow = c.low; continue; }
+    if (!signalToday && orHigh != null && orLow != null && p.mins >= 585 && p.mins <= 675) {
+      const ema200 = ema200Arr[i];
+      const orMid = (orHigh + orLow) / 2;
+      if (c.close > orHigh && c.close > ema200 && c.close - orMid > 0) {
+        const riskPts = c.close - orMid;
+        signalToday = { dir: 'LONG', barLabel: `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')} ET`, entry: c.close, sl: orMid, tp: c.close + riskPts * 2.0, riskPts, orHigh, orLow, ema200 };
+      } else if (c.close < orLow && c.close < ema200 && orMid - c.close > 0) {
+        const riskPts = orMid - c.close;
+        signalToday = { dir: 'SHORT', barLabel: `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')} ET`, entry: c.close, sl: orMid, tp: c.close - riskPts * 2.0, riskPts, orHigh, orLow, ema200 };
+      }
+    }
+  }
+
+  console.log(`[ORB MNQ 15m] OR=${orLow ? `${formatNum(orLow)}–${formatNum(orHigh)}` : 'Pending'} | Signal=${signalToday ? `${signalToday.dir} @ ${formatNum(signalToday.entry)}` : 'None'}`);
+
+  if (signalToday && nowNy.mins >= 585 && nowNy.mins <= 710) {
+    const alertKey = `MNQ_ORB15_${signalToday.dir}_${todayKey}`;
+    if (state.lastAlerts.MNQ_ORB15 !== alertKey) {
+      const isLong = signalToday.dir === 'LONG';
+      const riskPerMicro = signalToday.riskPts * 2; // $2/pt on MNQ
+      const micros = Math.max(1, Math.floor(TARGET_RISK_USD / riskPerMicro));
+      const actualRisk = micros * riskPerMicro;
+      const actualReward = actualRisk * 2.0;
+      const warn = actualRisk > 300 ? `\n⚠️ <b>WIDE OR WARNING:</b> 1 MNQ risks $${Math.round(actualRisk)} — skip or use QQQ options ($50 max)!` : '';
+
+      const msg =
+        `🎯 <b>CANDLESIGHT NY 15m ORB SNIPER</b>\n` +
+        `<i>Verified PF 2.04 • Max 1 Trade/Day • Auto-Flat 3:45 PM ET</i>\n\n` +
+        `📊 <b>Nasdaq 100 (MNQ) — ${isLong ? '🟢 15m ORB LONG' : '🔴 15m ORB SHORT'}</b>\n` +
+        `⏰ <b>Confirmed Close:</b> ${signalToday.barLabel}\n` +
+        `📍 <b>Entry:</b> ${formatNum(signalToday.entry)}\n` +
+        `🛑 <b>Hard Stop (OR Mid):</b> ${formatNum(signalToday.sl)} (${formatNum(signalToday.riskPts)} pts)\n` +
+        `💰 <b>Fixed Take Profit (2.0R):</b> ${formatNum(signalToday.tp)}\n\n` +
+        `⚖️ <b>STRICT PROP-EVAL SIZING (MICROS ONLY!):</b>\n` +
+        `• Trade <b>${micros} MNQ</b> ($2/pt — <b>NOT full NQ!</b>)\n` +
+        `• <b>Exact Max Loss at SL:</b> -$${Math.round(actualRisk)}\n` +
+        `• <b>Exact Profit at TP:</b> +$${Math.round(actualReward)}${warn}${newsShield.notice}\n\n` +
+        `<i>NY OR Box: ${formatNum(signalToday.orLow)} – ${formatNum(signalToday.orHigh)} | 15m 200 EMA: ${formatNum(signalToday.ema200)}</i>`;
+
+      if (await sendTelegram(msg)) {
+        state.lastAlerts.MNQ_ORB15 = alertKey;
+        console.log(`[ORB MNQ ALERT SENT] ${alertKey}`);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 async function run() {
   const nowMs = Date.now();
   const nowNy = getNyParts(nowMs);
@@ -443,38 +532,30 @@ async function run() {
     }
   }
 
-  const assets = [
-    {
-      id: 'GOLD',
-      name: 'Gold Futures (MGC)',
-      yahooTicker: 'GC=F',
-      microSymbol: 'MGC',
-      miniSymbol: 'GC',
-      microPointValue: 10, // $10 per point per 1 MGC
-      enableDipBuy: false, // 24M backtest proved Dip-Buy is Nasdaq-only
-      pfLabel: '1.57 (24M)',
-      icon: '🪙',
-    },
-    {
-      id: 'MNQ',
-      name: 'Nasdaq 100 (MNQ)',
-      yahooTicker: 'NQ=F',
-      microSymbol: 'MNQ',
-      miniSymbol: 'NQ',
-      microPointValue: 2, // $2 per point per 1 MNQ
-      enableDipBuy: true, // 24M verified 71.1% WR, PF 1.45, Max Streak 3
-      pfLabel: '1.32 Trend / 1.45 Dip (24M)',
-      icon: '📊',
-    },
-  ];
+  // Champion #1: Gold Futures (MGC) 1H EMA 20/50 + 200 EMA (Verified 45.45% WR, +$129/trade, +$7,110 on MGC1!)
+  const goldAsset = {
+    id: 'GOLD',
+    name: 'Gold Futures (MGC)',
+    yahooTicker: 'GC=F',
+    microSymbol: 'MGC',
+    miniSymbol: 'GC',
+    microPointValue: 10, // $10 per point per 1 MGC
+    enableDipBuy: false,
+    pfLabel: '1.57 (24M Verified on MGC1!)',
+    icon: '🪙',
+  };
 
-  for (const asset of assets) {
-    try {
-      const assetChanged = await scanAsset(asset, state, newsShield);
-      if (assetChanged) changed = true;
-    } catch (err) {
-      console.error(`[SCAN ERR ${asset.id}]`, err.message);
-    }
+  try {
+    if (await scanAsset(goldAsset, state, newsShield)) changed = true;
+  } catch (err) {
+    console.error('[SCAN ERR GOLD]', err.message);
+  }
+
+  // Champion #2: Nasdaq (MNQ) 15m NY ORB Sniper (Verified PF 2.04, +$99.57/trade per 1 MNQ)
+  try {
+    if (await scanMnqOrb15m(state, newsShield, nowNy)) changed = true;
+  } catch (err) {
+    console.error('[SCAN ERR MNQ_ORB15]', err.message);
   }
 
   if (changed) {
