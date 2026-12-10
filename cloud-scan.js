@@ -121,7 +121,84 @@ async function fetchYahoo15m(ticker) {
   return out;
 }
 
-async function scanOrbMarket(cfg, state) {
+async function fetchUsdRedFolderNews(todayKey) {
+  try {
+    const res = await fetch('https://nfs.faireconomy.media/ff_calendar_thisweek.json', {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    if (!res.ok) return [];
+    const events = await res.json();
+    if (!Array.isArray(events)) return [];
+
+    return events
+      .filter((e) => e.country === 'USD' && e.impact === 'High' && e.date)
+      .map((e) => {
+        const ms = Date.parse(e.date);
+        const ny = getNyParts(ms);
+        return {
+          title: e.title || 'USD High-Impact News',
+          ms,
+          dayKey: ny.dayKey,
+          mins: ny.mins,
+          timeLabel: `${String(ny.hour).padStart(2, '0')}:${String(ny.minute).padStart(2, '0')} ET`,
+          forecast: e.forecast || '',
+          previous: e.previous || '',
+        };
+      })
+      .filter((e) => e.dayKey === todayKey)
+      .sort((a, b) => a.ms - b.ms);
+  } catch (err) {
+    console.error('[NEWS CAL ERR]', err.message);
+    return [];
+  }
+}
+
+function evaluateNewsShield(todayEvents, nowMs, nowNy) {
+  if (!todayEvents || todayEvents.length === 0) {
+    return { blocked: false, reason: null, notice: '' };
+  }
+
+  // Rule 1: Full-day lockout on FOMC / Federal Funds Rate days (dead AM chop + 2:00 PM whipsaw)
+  const fomcEvent = todayEvents.find((e) => /fomc|federal funds rate/i.test(e.title));
+  if (fomcEvent) {
+    return {
+      blocked: true,
+      reason: `FOMC / Fed Rate Day (${fomcEvent.title} @ ${fomcEvent.timeLabel}) — All NY ORB trades locked out today`,
+      notice: '',
+    };
+  }
+
+  // Rule 2: Block entries within 30 min BEFORE or 30 min AFTER any USD High-Impact release
+  const nearEvent = todayEvents.find((e) => Math.abs(e.ms - nowMs) <= 30 * 60 * 1000);
+  if (nearEvent) {
+    return {
+      blocked: true,
+      reason: `Active Red-Folder News Blackout (±30m of ${nearEvent.title} @ ${nearEvent.timeLabel})`,
+      notice: '',
+    };
+  }
+
+  // Rule 3: Block entries if a Red-Folder release is coming up inside the NY morning window (9:45-12:00 ET)
+  const upcomingAm = todayEvents.find((e) => e.ms > nowMs && e.mins <= 720);
+  if (upcomingAm) {
+    return {
+      blocked: true,
+      reason: `Upcoming AM Red-Folder News (${upcomingAm.title} @ ${upcomingAm.timeLabel}) — Waiting until 30m after release`,
+      notice: '',
+    };
+  }
+
+  // Rule 4: Post-8:30 AM news (e.g. CPI/NFP) — allow trade after 9:45 AM ET OR settles, but stamp warning
+  const titles = [...new Set(todayEvents.map((e) => `${e.title} (${e.timeLabel})`))].slice(0, 3).join(', ');
+  const afternoonEvent = todayEvents.find((e) => e.ms > nowMs && e.mins > 720);
+  const notice = afternoonEvent
+    ? `\n📰 <b>NEWS SHIELD NOTICE:</b> ${afternoonEvent.title} drops at <b>${afternoonEvent.timeLabel}</b> — flatten or tighten SL 15m before release!`
+    : `\n📰 <b>POST-NEWS SESSION:</b> ${titles} already printed today — expect higher volatility (size conservative: 1 micro).`;
+
+  return { blocked: false, reason: null, notice };
+}
+
+async function scanOrbMarket(cfg, state, newsShield) {
   const candles = await fetchYahoo15m(cfg.yahooTicker);
   if (candles.length < 210) {
     console.log(`[SKIP] ${cfg.id}: only ${candles.length} confirmed 15m bars`);
@@ -208,6 +285,11 @@ async function scanOrbMarket(cfg, state) {
 
   // Only fire alert if signal occurred TODAY and within the NY entry window (before 11:45 AM ET)
   if (signalToday && nowNy.mins >= 585 && nowNy.mins <= 710) {
+    if (newsShield.blocked) {
+      console.log(`[NEWS SHIELD BLOCKED] ${cfg.id} ${signalToday.dir}: ${newsShield.reason}`);
+      return false;
+    }
+
     const alertKey = `${cfg.id}_ORB_${signalToday.dir}_${todayKey}`;
     if (state.lastAlerts[cfg.id] !== alertKey) {
       const isLong = signalToday.dir === 'LONG';
@@ -227,7 +309,7 @@ async function scanOrbMarket(cfg, state) {
 
       const msg =
         `🎯 <b>CANDLESIGHT NY 15m ORB SNIPER</b>\n` +
-        `<i>Max 1 A+ Trade/Day • Auto-Flat 3:45 PM ET</i>\n\n` +
+        `<i>Max 1 A+ Trade/Day • Live News Shield Active • Auto-Flat 3:45 PM ET</i>\n\n` +
         `${cfg.icon} <b>${cfg.name} — ${badge}</b>\n` +
         `⏰ <b>Confirmed Close:</b> ${signalToday.barLabel}\n` +
         `📍 <b>Entry:</b> ${formatNum(signalToday.entry)}\n` +
@@ -236,7 +318,7 @@ async function scanOrbMarket(cfg, state) {
         `⚖️ <b>EXACT PROP-EVAL SIZING (USE MICROS ONLY!):</b>\n` +
         `• Trade <b>${exactMicros} ${cfg.microSymbol}</b> ($${cfg.microPointValue}/pt — <b>NOT full ${cfg.miniSymbol}!</b>)\n` +
         `• <b>Exact Max Loss at SL:</b> -$${Math.round(actualRiskUsd)}\n` +
-        `• <b>Exact Profit at TP:</b> +$${Math.round(actualRewardUsd)}${sizeWarning}\n\n` +
+        `• <b>Exact Profit at TP:</b> +$${Math.round(actualRewardUsd)}${sizeWarning}${newsShield.notice}\n\n` +
         `🎯 <b>OR DEFINED-RISK OPTION ALTERNATIVE:</b>\n` +
         `• Buy 1–3 DTE <b>${cfg.etfSymbol} ${optionType}</b> ($50 max cost — 0% liquidation)\n\n` +
         `<i>NY OR Box: ${formatNum(signalToday.orLow)} – ${formatNum(signalToday.orHigh)} | 15m 200 EMA: ${formatNum(signalToday.ema200)}</i>`;
@@ -253,7 +335,8 @@ async function scanOrbMarket(cfg, state) {
 }
 
 async function run() {
-  const nowNy = getNyParts(Date.now());
+  const nowMs = Date.now();
+  const nowNy = getNyParts(nowMs);
   console.log(`[CLOUD ORB SCAN] NY Time: ${nowNy.dayKey} ${nowNy.weekday} ${String(nowNy.hour).padStart(2, '0')}:${String(nowNy.minute).padStart(2, '0')} ET`);
 
   if (nowNy.weekday === 'Sat' || nowNy.weekday === 'Sun') {
@@ -261,14 +344,48 @@ async function run() {
     return;
   }
 
-  // Only actively scan during NY RTH (9:30 AM - 12:00 PM ET) to keep cloud runs fast & clean
+  const state = loadState();
+  let changed = false;
+
+  // Fetch today's live USD High-Impact (Red-Folder) economic calendar events
+  const todayNews = await fetchUsdRedFolderNews(nowNy.dayKey);
+  const newsShield = evaluateNewsShield(todayNews, nowMs, nowNy);
+  console.log(`[NEWS SHIELD] Today USD Red-Folder Events: ${todayNews.length} | Blocked: ${newsShield.blocked}${newsShield.reason ? ` (${newsShield.reason})` : ''}`);
+
+  // Send 1 daily morning Red-Folder News Alert between 8:00 AM and 9:30 AM ET
+  if (todayNews.length > 0 && nowNy.mins >= 480 && nowNy.mins <= 575 && state.lastNewsBriefDate !== nowNy.dayKey) {
+    const lines = todayNews
+      .map((e) => `• <b>${e.timeLabel}</b> — ${e.title}${e.forecast ? ` (Est: ${e.forecast}, Prev: ${e.previous})` : ''}`)
+      .join('\n');
+    const isFomc = /fomc|federal funds rate/i.test(todayNews.map((e) => e.title).join(' '));
+    const statusLine = isFomc
+      ? `🛡 <b>FOMC LOCKOUT ACTIVE:</b> All automated entries are paused today to avoid Fed whipsaws.`
+      : `🛡 <b>NEWS SHIELD ACTIVE:</b> Bot blocks entries ±30m around every Red-Folder release.`;
+
+    const briefMsg =
+      `🚨 <b>CANDLESIGHT RED-FOLDER NEWS BRIEFING (${nowNy.dayKey})</b>\n\n` +
+      `${lines}\n\n` +
+      `${statusLine}`;
+    const sent = await sendTelegram(briefMsg);
+    if (sent) {
+      state.lastNewsBriefDate = nowNy.dayKey;
+      changed = true;
+      console.log(`[NEWS BRIEF SENT] ${nowNy.dayKey}`);
+    }
+  }
+
+  // Only actively scan NY ORB during NY RTH (9:30 AM - 12:00 PM ET)
   if (nowNy.mins < 570 || nowNy.mins > 720) {
     console.log('[OFF-WINDOW] Outside NY ORB window (9:30 AM - 12:00 PM ET). Standing by.');
+    if (changed) saveState(state);
     return;
   }
 
-  const state = loadState();
-  let changed = false;
+  if (newsShield.blocked) {
+    console.log(`[NEWS LOCKOUT] Skipping ORB scan: ${newsShield.reason}`);
+    if (changed) saveState(state);
+    return;
+  }
 
   const markets = [
     {
@@ -295,7 +412,7 @@ async function run() {
 
   for (const m of markets) {
     try {
-      const fired = await scanOrbMarket(m, state);
+      const fired = await scanOrbMarket(m, state, newsShield);
       if (fired) changed = true;
     } catch (err) {
       console.error(`[ORB ERR ${m.id}]`, err.message);
