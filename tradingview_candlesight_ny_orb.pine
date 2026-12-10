@@ -23,16 +23,16 @@ useEma   = input.bool(true, "Require 200 EMA Trend Alignment", group=grp_orb)
 
 grp_risk = "2. Prop-Eval Risk & Exits"
 slMode   = input.string("Midpoint", "Stop Loss Placement", options=["Midpoint", "Full Range"], group=grp_risk)
-tpR      = input.float(2.0, "Fixed Take Profit (R-Multiple)", step=0.25, group=grp_risk)
-riskUsd  = input.float(250.0, "Fixed Dollar Risk Per Trade ($)", step=25.0, group=grp_risk)
+tpR      = input.float(2.5, "Fixed Take Profit (R-Multiple)", step=0.25, group=grp_risk)
+riskUsd  = input.float(200.0, "Fixed Dollar Risk Per Trade ($)", step=25.0, group=grp_risk)
 autoSize = input.bool(true, "Auto-Calculate Contracts for Fixed $ Risk", group=grp_risk)
 
 // --- Calculations ---
 ema200 = ta.ema(close, emaLen)
 
-// NY Session Windows (America/New_York)
+// NY Session Windows (America/New_York — Exact 9:30-11:00 AM ET Sniper Window)
 isOrBar      = not na(time(timeframe.period, "0930-0945", "America/New_York"))
-inEntryWin   = not na(time(timeframe.period, "0945-1130", "America/New_York"))
+inEntryWin   = not na(time(timeframe.period, "0945-1100", "America/New_York"))
 isEodFlat    = not na(time(timeframe.period, "1545-1600", "America/New_York"))
 isNewNyDay   = dayofmonth(time, "America/New_York") != dayofmonth(time[1], "America/New_York")
 
